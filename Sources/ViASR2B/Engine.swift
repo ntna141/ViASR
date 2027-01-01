@@ -38,12 +38,14 @@ actor Engine {
         decoder = try Decoder(directory: directory, tokens: tokens) { $0 == nil ? step : prompt }
     }
 
-    func recognize(_ samples: ArraySlice<Float>) throws -> String {
+    func recognize(_ samples: ArraySlice<Float>, draft: [Int] = []) throws -> Hypothesis {
         try Task.checkCancellation()
-        guard samples.count >= 320, samples.contains(where: { $0 != 0 }) else { return "" }
+        guard samples.count >= 320, samples.contains(where: { $0 != 0 }) else {
+            return Hypothesis(text: "", ids: [], passes: 0)
+        }
         return try autoreleasepool {
             let mel = try features.compute(samples)
-            return try decoder.decode(encoder.encode(mel))
+            return try decoder.decode(encoder.encode(mel), draft: draft)
         }
     }
 }

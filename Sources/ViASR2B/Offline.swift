@@ -1,58 +1,81 @@
-import Accelerate
 import Foundation
 import ViASRInference
 
 struct Offline: OfflinePolicy {
-    private static let sampleRate = Engine.sampleRate
-    private static let window = 35 * sampleRate
-    private static let searchStart = 30 * sampleRate
-    private static let energyWindow = sampleRate / 10
-
     let engine: Engine
 
     func transcribe(_ audio: any AudioReader) async throws -> [Phrase] {
-        var converter: Resampler?
-        var samples = [Float]()
-        var offset = 0
+        var windows = try OfflineWindows(audio: audio, detect: SileroVAD().probability)
+        return try await windows.transcribe { try await engine.recognize($0).text }
+    }
+}
+
+struct OfflineWindows {
+    private let audio: any AudioReader
+    private let detect: (ArraySlice<Float>) -> Float
+    private var window = AudioWindow()
+    private var converter: Resampler?
+    private var samples = [Float]()
+    private var offset = 0
+    private var ended = false
+
+    init(audio: any AudioReader, detect: @escaping (ArraySlice<Float>) -> Float) {
+        self.audio = audio
+        self.detect = detect
+    }
+
+    mutating func transcribe(
+        recognize: @Sendable (ArraySlice<Float>) async throws -> String
+    ) async throws -> [Phrase] {
         var result = [Phrase]()
-        while true {
+        var next = try await readWindow()
+        while let current = next {
+            try Task.checkCancellation()
+            guard let speech = current.speech else {
+                next = try await readWindow()
+                continue
+            }
+            let text: String
+            if ended && samples.isEmpty {
+                text = try await recognize(speech)
+                next = nil
+            } else {
+                async let decoded = recognize(speech)
+                next = try await readWindow()
+                text = try await decoded
+            }
+            if !text.isEmpty { result.append(Phrase(text: text, range: current.range)) }
+        }
+        return result
+    }
+
+    private mutating func readWindow() async throws -> (speech: ArraySlice<Float>?, range: Range<Duration>)? {
+        while !ended && samples.count <= AudioWindow.limit {
             try Task.checkCancellation()
             let chunk = try await audio.read()
             if let chunk {
                 guard chunk.samples.allSatisfy(\.isFinite) else { throw ModelError.invalidAudio }
                 if converter == nil { converter = try Resampler(rate: chunk.sampleRate) }
                 guard converter?.rate == chunk.sampleRate else { throw ModelError.invalidAudio }
+            } else {
+                ended = true
             }
             try converter?.append(chunk?.samples, to: &samples)
-            while samples.count > Self.window || (chunk == nil && !samples.isEmpty) {
-                try Task.checkCancellation()
-                let count = Self.split(samples)
-                let text = try await engine.recognize(samples.prefix(count))
-                if !text.isEmpty {
-                    let start = Duration.seconds(Double(offset) / Double(Self.sampleRate))
-                    let end = Duration.seconds(Double(offset + count) / Double(Self.sampleRate))
-                    result.append(Phrase(text: text, range: start..<end))
-                }
-                offset += count
-                samples.removeFirst(count)
-            }
-            if chunk == nil { return result }
         }
-    }
-
-    static func split(_ samples: [Float]) -> Int {
-        guard samples.count > window else { return samples.count }
-        var best = Float.infinity, cut = searchStart
-        samples.withUnsafeBufferPointer { buffer in
-            for i in stride(from: searchStart, to: window - energyWindow, by: energyWindow) {
-                var energy: Float = 0
-                vDSP_svesq(buffer.baseAddress! + i, 1, &energy, vDSP_Length(energyWindow))
-                if energy < best {
-                    cut = i
-                    best = energy
-                }
-            }
+        guard !samples.isEmpty else { return nil }
+        let (count, hasSpeech) = try window.next(samples, detect: detect)
+        let start = Duration.seconds(Double(offset) / Double(Engine.sampleRate))
+        offset += count
+        let end = Duration.seconds(Double(offset) / Double(Engine.sampleRate))
+        guard hasSpeech else {
+            samples.removeFirst(count)
+            return (nil, start..<end)
         }
-        return cut
+        let speech = samples.prefix(count)
+        let tail = samples.dropFirst(count)
+        samples = []
+        if !ended { samples.reserveCapacity(AudioWindow.limit + tail.count) }
+        samples.append(contentsOf: tail)
+        return (speech, start..<end)
     }
 }

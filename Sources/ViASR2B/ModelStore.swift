@@ -23,7 +23,7 @@ package actor ModelStore {
     }
 
     init(directory: URL? = nil, download: @escaping @Sendable (URL) async throws -> URL = ModelStore.fetch) {
-        self.directory = directory ?? URL.applicationSupportDirectory.appending(path: "ViASR/\(Self.revision)")
+        self.directory = directory ?? URL.applicationSupportDirectory.appending(path: "ViASR/\(Self.revision)-128-448")
         self.fetchAsset = download
     }
 
@@ -35,12 +35,13 @@ package actor ModelStore {
 
         let split: Variant?
         let flexible: Variant?
+        let streaming: Variant?
         let path: String
         let size: Int
         let sha256: String
 
         func matchesSize(at file: URL) -> Bool {
-            (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) == size
+            (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) == (streaming?.size ?? size)
         }
 
         func verify(_ file: URL, variant: Variant? = nil) throws {
@@ -74,13 +75,20 @@ package actor ModelStore {
             guard let asset = files.first(where: { $0.path == path }), let variant = asset[keyPath: key] else {
                 return false
             }
-            return try url.appending(path: path).resourceValues(forKeys: [.fileSizeKey]).fileSize == variant.size
+            do {
+                try asset.verify(url.appending(path: path), variant: variant)
+                return true
+            } catch ModelError.invalidAsset {
+                return false
+            }
         }
         let split = try matches("dec.mlmodelc/model.mil", \.split)
-        let flexible = try matches("front.mlmodelc/model.mil", \.flexible)
+        let front = "front.mlmodelc/model.mil"
+        let streaming = try matches(front, \.streaming)
+        let flexible = try !streaming && matches(front, \.flexible)
         for asset in files {
             let decoder = split ? asset.split : nil
-            let encoder = flexible ? asset.flexible : nil
+            let encoder = streaming ? asset.streaming : (flexible ? asset.flexible : nil)
             try asset.verify(url.appending(path: asset.path), variant: decoder ?? encoder)
         }
     }
@@ -146,9 +154,22 @@ package actor ModelStore {
         let ready = root.appending(path: ".ready")
         if manager.fileExists(atPath: ready.path) { try manager.removeItem(at: ready) }
         let base = URL(string: "https://huggingface.co/nl1cs/vi-asr-2b/resolve/\(Self.revision)/ane/")!
+        guard let archive = Bundle.module.url(forResource: "Encoder128", withExtension: "deflate") else {
+            throw ModelError.invalidAsset("Encoder128.deflate")
+        }
+        let data = try (Data(contentsOf: archive) as NSData).decompressed(using: .zlib)
+        let graphs = try PropertyListDecoder().decode([String: Data].self, from: data as Data)
         for asset in try assets {
             try Task.checkCancellation()
-            try await transfer(asset, from: base, to: root)
+            if let variant = asset.streaming {
+                guard let graph = graphs[asset.path] else { throw ModelError.invalidAsset(asset.path) }
+                let file = root.appending(path: asset.path)
+                try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try graph.write(to: file, options: .atomic)
+                try asset.verify(file, variant: variant)
+            } else {
+                try await transfer(asset, from: base, to: root)
+            }
         }
         try Task.checkCancellation()
         try Data().write(to: ready, options: .atomic)

@@ -1,7 +1,19 @@
 import CoreML
 import Foundation
 
+struct Hypothesis: Equatable, Sendable {
+    let text: String
+    let ids: [Int]
+    let passes: Int
+}
+
 struct Decoder {
+    private enum Step {
+        case advance
+        case retry
+        case end
+    }
+
     private let prompt: Pass
     private let generation: Pass
     private let tokens: Tokens
@@ -20,33 +32,69 @@ struct Decoder {
     }
 
     func decode(_ audio: Encoded) throws -> String {
+        try decode(audio, draft: []).text
+    }
+
+    func decode(_ audio: Encoded, draft: [Int]) throws -> Hypothesis {
         keys.fill()
         values.fill()
         let first = try prompt.provider(audio, keys: keys, values: values)
         let rest = try generation.model === prompt.model
             ? first : generation.provider(audio, keys: keys, values: values)
         var ids = tokens.prompt
+        var verifying = generation.outputWidth > 1 && !draft.isEmpty
+        var remaining = verifying ? draft[...] : []
+        let limit = ids.count + 500
         var position = 0
-        for _ in 0..<500 {
+        var passes = 0
+        while true {
             try Task.checkCancellation()
-            let count = ids.count - position
             let pass = position == 0 ? prompt : generation
             let provider = position == 0 ? first : rest
-            pass.prepare(ids[position...], at: position, embeddings: embeddings)
-            let next = try autoreleasepool {
+            let count = ids.count - position
+            let guesses = remaining.prefix(max(0, pass.outputWidth - count))
+            if guesses.isEmpty {
+                pass.prepare(ids[position...], at: position, embeddings: embeddings)
+            } else {
+                pass.prepare(ids[position...] + guesses, at: position, embeddings: embeddings)
+            }
+            passes += 1
+            let step: Step = try autoreleasepool {
                 let output = try pass.model.prediction(from: provider)
                 let logits = try output.tensor("logits", channels: 16384, width: pass.outputWidth)
-                let token = try select(logits, row: pass.outputWidth == 1 ? 0 : count - 1, history: ids)
-                if token == tokens.end { return token }
-                try append(output.tensor("k_new", channels: 4096, width: pass.width), to: keys, at: position, count: count)
-                try append(output.tensor("v_new", channels: 4096, width: pass.width), to: values, at: position, count: count)
-                return token
+                for index in 0...guesses.count {
+                    let row = pass.outputWidth == 1 ? 0 : count - 1 + index
+                    let (token, tied) = try select(logits, row: row, history: ids)
+                    if tied && verifying { return .retry }
+                    if token == tokens.end { return .end }
+                    ids.append(token)
+                    guard ids.count < limit else { throw ModelError.tokenLimit }
+                    if !remaining.isEmpty && remaining.removeFirst() != token {
+                        remaining = []
+                        break
+                    }
+                }
+                let verified = ids.count - 1 - position
+                try append(output.tensor("k_new", channels: 4096, width: pass.width), to: keys, at: position, count: verified)
+                try append(output.tensor("v_new", channels: 4096, width: pass.width), to: values, at: position, count: verified)
+                position += verified
+                return .advance
             }
-            if next == tokens.end { return tokens.text(Array(ids.dropFirst(tokens.prompt.count))) }
-            position = ids.count
-            ids.append(next)
+            switch step {
+            case .advance:
+                continue
+            case .retry:
+                keys.fill()
+                values.fill()
+                ids = tokens.prompt
+                position = 0
+                remaining = []
+                verifying = false
+            case .end:
+                let generated = Array(ids.dropFirst(tokens.prompt.count))
+                return Hypothesis(text: tokens.text(generated), ids: generated, passes: passes)
+            }
         }
-        throw ModelError.tokenLimit
     }
 
     private func append(_ source: MLMultiArray, to cache: MLMultiArray, at position: Int, count: Int) {
@@ -60,7 +108,7 @@ struct Decoder {
         }
     }
 
-    private func select(_ logits: MLMultiArray, row: Int, history: [Int]) throws -> Int {
+    private func select(_ logits: MLMultiArray, row: Int, history: [Int]) throws -> (token: Int, tied: Bool) {
         var banned: [Int] = []
         if history.count >= 8 {
             let prefix = history.suffix(7)
@@ -72,15 +120,19 @@ struct Decoder {
         return try logits.withUnsafeBufferPointer(ofType: Float16.self) { scores in
             var best = -Float16.infinity
             var token = -1
+            var tied = false
             for id in 0..<16384 {
                 let score = scores[id * stride + offset]
-                if score > best && !banned.contains(id) {
-                    best = score
-                    token = id
+                if score >= best && !banned.contains(id) {
+                    tied = score == best
+                    if !tied {
+                        best = score
+                        token = id
+                    }
                 }
             }
             guard token >= 0 else { throw ModelError.invalidOutput("logits") }
-            return token
+            return (token, tied)
         }
     }
 }

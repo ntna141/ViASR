@@ -79,8 +79,13 @@ struct Encoder {
 
     private let front: MLModel
     private let blocks: [MLModel]
-    private let full: Window
+    private let primary: Window
+    private let decoderKeys: MLMultiArray
+    private let decoderValues: MLMultiArray
     private let short: Window?
+
+    var width: Int { primary.width }
+    var shortWidth: Int? { short?.width }
 
     init(load: (String) throws -> MLModel) throws {
         try self.init(front: load("front"), blocks: Self.blockNames.map(load))
@@ -89,32 +94,48 @@ struct Encoder {
     init(front: MLModel, blocks: [MLModel]) throws {
         self.front = front
         self.blocks = blocks
-        full = try Window(width: 448)
         let constraint = front.modelDescription.inputDescriptionsByName["mel"]?.multiArrayConstraint
-        let flexible = constraint?.shapeConstraint.enumeratedShapes.contains([1, 1, 1280, 128]) == true
-        short = try flexible ? Window(width: 160) : nil
+        guard let shape = constraint?.shape, shape.count == 4, [1024, 1280, 3584].contains(shape[2].intValue) else {
+            throw ModelError.invalidAsset("encoder shape")
+        }
+        primary = try Window(width: shape[2].intValue / 8)
+        if primary.width == 448 {
+            decoderKeys = primary.keys
+            decoderValues = primary.values
+        } else {
+            decoderKeys = try Window.buffer(8192, width: 448)
+            decoderValues = try Window.buffer(8192, width: 448)
+        }
+        let shapes = constraint?.shapeConstraint.enumeratedShapes ?? []
+        let smaller = [128, 160].first { shapes.contains([1, 1, NSNumber(value: $0 * 8), 128]) }
+        short = try primary.width == 448 ? smaller.map { try Window(width: $0) } : nil
     }
 
-    func encode(_ features: [Float]) throws -> Encoded {
-        let window = short.flatMap { features.count <= $0.mel.count ? $0 : nil } ?? full
+    func encode(
+        _ features: [Float],
+        predict: (MLModel, MLFeatureProvider, MLPredictionOptions) throws -> MLFeatureProvider = {
+            try $0.prediction(from: $1, options: $2)
+        }
+    ) throws -> Encoded {
+        let window = short.flatMap { features.count <= $0.mel.count ? $0 : nil } ?? primary
         let length = try window.prepare(features)
-        var output = try front.prediction(from: window.input, options: window.scratch[0])
+        var output = try predict(front, window.input, window.scratch[0])
         for (index, block) in blocks.enumerated() {
             try Task.checkCancellation()
             output = try autoreleasepool {
                 let input = try window.provider(output)
                 let options = index == blocks.count - 1 ? window.final : window.scratch[(index + 1) % 2]
-                return try block.prediction(from: input, options: options)
+                return try predict(block, input, options)
             }
         }
         let keys = try output.tensor("cross_k", channels: 8192, width: window.width)
         let values = try output.tensor("cross_v", channels: 8192, width: window.width)
-        if window.width == full.width {
+        if window.width == 448 {
             return Encoded(keys: keys, values: values, length: length)
         }
-        try full.pad(keys, into: full.keys)
-        try full.pad(values, into: full.values)
-        return Encoded(keys: full.keys, values: full.values, length: length)
+        try Window.pad(keys, into: decoderKeys)
+        try Window.pad(values, into: decoderValues)
+        return Encoded(keys: decoderKeys, values: decoderValues, length: length)
     }
 }
 
@@ -131,11 +152,12 @@ private struct Window {
     private let convolution: MLMultiArray
     private let rotation: Rotary
 
+    static func buffer(_ channels: Int, width: Int) throws -> MLMultiArray {
+        try MLMultiArray.sharedAttention(channels: channels, width: width)
+            ?? MLMultiArray(half: [1, channels, 1, width])
+    }
+
     init(width: Int) throws {
-        func buffer(_ channels: Int) throws -> MLMultiArray {
-            try MLMultiArray.sharedAttention(channels: channels, width: width)
-                ?? MLMultiArray(half: [1, channels, 1, width])
-        }
         self.width = width
         mel = try MLMultiArray(half: [1, 1, width * 8, 128])
         masks = try [width * 4, width * 2, width].map { try MLMultiArray(half: [1, 1, $0, 1]) }
@@ -146,10 +168,10 @@ private struct Window {
         convolution = try MLMultiArray(half: [1, 1, 1, width])
         rotation = try Rotary(rows: width, width: 80)
         rotation.update(position: 0, count: width)
-        keys = try buffer(8192)
-        values = try buffer(8192)
+        keys = try Self.buffer(8192, width: width)
+        values = try Self.buffer(8192, width: width)
         final.outputBackings = ["cross_k": keys, "cross_v": values]
-        for options in scratch { options.outputBackings = ["x_out": try buffer(1280)] }
+        for options in scratch { options.outputBackings = ["x_out": try Self.buffer(1280, width: width)] }
     }
 
     func prepare(_ features: [Float]) throws -> Int {
@@ -176,7 +198,8 @@ private struct Window {
         ])
     }
 
-    func pad(_ source: MLMultiArray, into target: MLMultiArray) throws {
+    static func pad(_ source: MLMultiArray, into target: MLMultiArray) throws {
+        let width = target.shape[3].intValue
         let count = source.shape[3].intValue
         let stride = source.strides[1].intValue
         guard source.strides[3] == 1, stride >= count, count <= width else {

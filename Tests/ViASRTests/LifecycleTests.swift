@@ -26,13 +26,13 @@ func installedBackends() async throws {
     #expect(first.model == .viASR2B)
     #expect(first.inference == .ane)
     weak var engine: Engine?
-    engine = (first.policies?.offline as? Offline)?.engine
+    engine = (await first.cache.policies?.offline as? Offline)?.engine
     #expect(engine != nil)
-    #expect((second.policies?.offline as? Offline)?.engine === engine)
-    first.unload()
-    first.unload()
-    #expect(!first.isLoaded)
-    #expect(second.isLoaded)
+    #expect((await second.cache.policies?.offline as? Offline)?.engine === engine)
+    await first.unload()
+    await first.unload()
+    #expect(await first.isLoaded == false)
+    #expect(await second.isLoaded)
     let reloaded: Transcript
     do {
         let dentist = audio.deletingLastPathComponent().appending(path: "dentist.wav")
@@ -42,23 +42,23 @@ func installedBackends() async throws {
         let other = try await appointment
         #expect(other.text == "Reminder: Your appointment with the dentist is on Tuesday at 3 in the afternoon. Please bring your insurance card.")
     }
-    #expect(first.isLoaded)
-    #expect((first.policies?.offline as? Offline)?.engine === engine)
-    first.unload()
+    #expect(await first.isLoaded)
+    #expect((await first.cache.policies?.offline as? Offline)?.engine === engine)
+    await first.unload()
     let transcript = try await second.transcribe(audio)
     #expect(reloaded == transcript)
     #expect(transcript.text == "Tomorrow will be sunny in the morning with clouds and light rain arriving in the evening.")
     let cpu = try await Transcriber.load(model: .viASR2B, inference: .cpu)
     #expect(cpu.inference == .cpu)
-    #expect((cpu.policies?.offline as? Offline)?.engine !== engine)
-    second.unload()
+    #expect((await cpu.cache.policies?.offline as? Offline)?.engine !== engine)
+    await second.unload()
     #expect(engine == nil)
     let actual = try await cpu.transcribe(audio)
     #expect(actual.text == transcript.text)
-    cpu.unload()
+    await cpu.unload()
     #expect(try await Transcriber.isInstalled())
     let reopened = try await Transcriber.loadIfInstalled()
-    #expect(reopened?.isLoaded == true)
+    #expect(await reopened?.isLoaded == true)
 }
 
 @Test(.enabled(if: ProcessInfo.processInfo.environment["VIASR_LAZY"] != nil))
@@ -66,18 +66,18 @@ func oneLineTranscription() async throws {
     let env = ProcessInfo.processInfo.environment
     let audio = URL(filePath: try #require(env["VIASR_AUDIO"])).appending(path: "weather.wav")
     try #require(try await Transcriber.isInstalled())
-    defer { Transcriber.shared.unload() }
     let transcript = try await Transcriber.transcribe(audio)
     #expect(transcript.text == "Tomorrow will be sunny in the morning with clouds and light rain arriving in the evening.")
-    #expect(Transcriber.shared.isLoaded)
-    Transcriber.shared.unload()
-    #expect(!Transcriber.shared.isLoaded)
+    #expect(await Transcriber.shared.isLoaded)
+    await Transcriber.shared.unload()
+    #expect(await Transcriber.shared.isLoaded == false)
     let silence = try await Transcriber.transcribe([Float](repeating: 0, count: 16000), sampleRate: 16000)
+    await Transcriber.shared.unload()
     #expect(silence.text.isEmpty)
     let asr = Transcriber()
-    #expect(!asr.isLoaded)
+    #expect(await asr.isLoaded == false)
     #expect(try await asr.transcribe(audio) == transcript)
-    asr.unload()
+    await asr.unload()
     try await asr.load()
-    #expect(asr.isLoaded)
+    #expect(await asr.isLoaded)
 }

@@ -14,11 +14,70 @@ import Testing
     #expect(sliced == isolated)
 }
 
-@Test func quietBoundary() {
-    var audio = [Float](repeating: 1, count: 560001)
-    audio.replaceSubrange(512000..<513600, with: repeatElement(0, count: 1600))
-    #expect(Offline.split(audio) == 512000)
-    #expect(Offline.split(Array(audio.dropLast())) == 560000)
+@Test func offlineSileroBoundary() throws {
+    let audio = [Float](repeating: 1, count: AudioWindow.limit + 1)
+    var window = AudioWindow()
+    let first = try window.next(audio) { frame in
+        switch frame.startIndex {
+        case 496128: 0.001
+        case 512000..<515072: 0.2
+        default: 0.95
+        }
+    }
+    #expect(first.count == 513536)
+    #expect(first.hasSpeech)
+    var exact = AudioWindow()
+    let full = try exact.next(Array(audio.dropLast())) { _ in 0.8 }
+    #expect(full.count == AudioWindow.limit)
+    #expect(full.hasSpeech)
+
+    var continuous = AudioWindow()
+    let forced = try continuous.next(audio) { frame in
+        frame.startIndex == 528384 ? 0.65 : 0.95
+    }
+    #expect(forced.count == 528384)
+}
+
+@Test func offlineSileroScansEachSampleOnce() throws {
+    var audio = [Float](repeating: 1, count: 3 * AudioWindow.limit + 17)
+    let total = audio.count
+    var analyzed = 0
+    var offset = 0
+    var window = AudioWindow()
+    var decisions = [Bool]()
+    while !audio.isEmpty {
+        let decision = try window.next(audio) { frame in
+            #expect(offset + frame.startIndex == analyzed)
+            analyzed += frame.count
+            return (31 * 16000 ..< 35 * 16000).contains(analyzed) ? 0.9 : 0.01
+        }
+        decisions.append(decision.hasSpeech)
+        offset += decision.count
+        audio.removeFirst(decision.count)
+    }
+    #expect(analyzed == total)
+    #expect(decisions == [false, true, false, false])
+}
+
+@Test func offlineSileroStopsAfterSpeechInFinalWindow() throws {
+    var window = AudioWindow()
+    let samples = [Float](repeating: 0.5, count: 32000)
+    var frames = 0
+    let decision = try window.next(samples) { _ in
+        frames += 1
+        return 0.9
+    }
+    #expect(decision.count == samples.count)
+    #expect(decision.hasSpeech)
+    #expect(frames == 1)
+}
+
+@Test func offlineSileroKeepsUncertainSpeech() throws {
+    var window = AudioWindow()
+    let samples = [Float](repeating: 0.001, count: 3600)
+    let decision = try window.next(samples) { frame in frame.count < 512 ? 0.15 : 0.01 }
+    #expect(decision.hasSpeech)
+    #expect(decision.count == samples.count)
 }
 
 @Test func sampleReaderBoundaries() async throws {
@@ -80,6 +139,14 @@ func offlineReference() async throws {
     #expect(long.segments.map(\.text) == [weather, weather])
     #expect(long.segments.first?.range.upperBound == .seconds(30))
     #expect(long.segments.last?.range.lowerBound == .seconds(30))
+    let leading = [Float](repeating: 0, count: 36 * 16000)
+    let delayed = try await asr.transcribe(leading + audio, sampleRate: 16000)
+    #expect(delayed.segments.map(\.text) == [weather])
+    let range = try #require(delayed.segments.first?.range)
+    #expect((Duration.seconds(30)...Duration.seconds(35)).contains(range.lowerBound))
+    #expect(range.upperBound == .seconds(Double(leading.count + audio.count) / 16000))
+    let soft = try await asr.transcribe(audio.map { $0 * 0.01 }, sampleRate: 16000)
+    #expect(soft.text == weather)
     async let first = asr.transcribe(audio, sampleRate: 16000)
     async let second = asr.transcribe(base.appending(path: "dentist.wav"))
     let results = try await (first, second)

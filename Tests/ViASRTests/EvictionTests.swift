@@ -25,7 +25,7 @@ private struct Counter: OfflinePolicy {
     let asr = Transcriber(model: .viASR2B, inference: .cpu, idleUnload: .milliseconds(100)) {
         try await loader.load()
     }
-    #expect(!asr.isLoaded)
+    #expect(await asr.isLoaded == false)
     await #expect(throws: AudioError.invalidSampleRate) {
         try await asr.transcribe([1], sampleRate: 0)
     }
@@ -36,21 +36,21 @@ private struct Counter: OfflinePolicy {
     #expect(pair.0.text == "1")
     #expect(pair.1.text == "2")
     #expect(await loader.calls == 1)
-    #expect(asr.isLoaded)
+    #expect(await asr.isLoaded)
     try await asr.cache.use { _ in
         try await Task.sleep(for: .milliseconds(150))
-        #expect(asr.isLoaded)
+        #expect(await asr.isLoaded)
     }
-    #expect(asr.isLoaded)
-    for _ in 0..<100 where asr.isLoaded {
+    #expect(await asr.isLoaded)
+    for _ in 0..<100 where await asr.isLoaded {
         try await Task.sleep(for: .milliseconds(10))
     }
-    #expect(!asr.isLoaded)
+    #expect(await asr.isLoaded == false)
     try await asr.load()
-    #expect(asr.isLoaded)
+    #expect(await asr.isLoaded)
     #expect(await loader.calls == 2)
-    asr.cache.memoryPressure()
-    #expect(!asr.isLoaded)
+    await asr.cache.memoryPressure()
+    #expect(await asr.isLoaded == false)
     #expect(try await asr.transcribe([4], sampleRate: 16000).text == "1")
     #expect(await loader.calls == 3)
 }
@@ -60,19 +60,19 @@ private struct Counter: OfflinePolicy {
     let cache = EngineCache(initial: nil, idleUnload: nil) { try await loader.load() }
     try await cache.use { _ in
         try await cache.use { _ in
-            cache.memoryPressure()
-            #expect(cache.policies != nil)
+            await cache.memoryPressure()
+            #expect(await cache.policies != nil)
         }
-        #expect(cache.policies != nil)
+        #expect(await cache.policies != nil)
     }
-    #expect(cache.policies == nil)
+    #expect(await cache.policies == nil)
     try await cache.use { policy in
-        cache.unload()
-        #expect(cache.policies == nil)
+        await cache.unload()
+        #expect(await cache.policies == nil)
         let phrases = try await policy.offline.transcribe(Samples(PCM([1], sampleRate: 16000)))
         #expect(phrases.first?.text == "1")
     }
-    #expect(cache.policies == nil)
+    #expect(await cache.policies == nil)
     #expect(await loader.calls == 2)
 }
 
@@ -86,10 +86,98 @@ private struct Counter: OfflinePolicy {
     }
     let prewarm = Task { try await asr.load() }
     for await _ in entered { break }
-    asr.unload()
+    await asr.unload()
     gate.finish()
     try await prewarm.value
-    #expect(!asr.isLoaded)
+    #expect(await asr.isLoaded == false)
     try await asr.load()
-    #expect(asr.isLoaded)
+    #expect(await asr.isLoaded)
+}
+
+private actor ControlledLoader {
+    private let requests: AsyncStream<CheckedContinuation<Policies, Error>>.Continuation
+    nonisolated let loads: AsyncStream<CheckedContinuation<Policies, Error>>
+
+    init() {
+        (loads, requests) = AsyncStream.makeStream()
+    }
+
+    func load() async throws -> Policies {
+        try await withCheckedThrowingContinuation { requests.yield($0) }
+    }
+}
+
+@Test(.timeLimit(.minutes(1)))
+func cacheRejectsStaleCompletion() async throws {
+    let loader = ControlledLoader()
+    var requests = loader.loads.makeAsyncIterator()
+    let cache = EngineCache(initial: nil, idleUnload: nil, load: loader.load)
+    let pending = Task { try await cache.use { $0 } }
+    let old = try #require(await requests.next())
+    await cache.unload()
+    let replacement = Task { try await cache.use { $0 } }
+    let new = try #require(await requests.next())
+    let first = Marker()
+    let second = Marker()
+    new.resume(returning: Policies(offline: second))
+    #expect(try await replacement.value.offline as? Marker === second)
+    old.resume(returning: Policies(offline: first))
+    #expect(try await pending.value.offline as? Marker === first)
+    #expect(await cache.policies?.offline as? Marker === second)
+}
+
+private final class Marker: OfflinePolicy {
+    func transcribe(_ audio: any AudioReader) async throws -> [Phrase] { [] }
+}
+
+@Test(.timeLimit(.minutes(1)))
+func cacheRetriesFailedLoad() async throws {
+    let loader = ControlledLoader()
+    var requests = loader.loads.makeAsyncIterator()
+    let cache = EngineCache(initial: nil, idleUnload: nil, load: loader.load)
+    let pending = Task { try await cache.use { _ in } }
+    let first = try #require(await requests.next())
+    first.resume(throwing: TranscriberError.notInstalled)
+    await #expect(throws: TranscriberError.notInstalled) { try await pending.value }
+    #expect(await cache.policies == nil)
+    let retry = Task { try await cache.use { _ in } }
+    let second = try #require(await requests.next())
+    second.resume(returning: Policies(offline: Counter()))
+    try await retry.value
+    #expect(await cache.policies != nil)
+}
+
+@Test(.timeLimit(.minutes(1)))
+func cacheCancellationReleasesLoad() async throws {
+    let loader = ControlledLoader()
+    var requests = loader.loads.makeAsyncIterator()
+    let cache = EngineCache(initial: nil, idleUnload: nil, load: loader.load)
+    let pending = Task { try await cache.use { _ in } }
+    let blocked = try #require(await requests.next())
+    defer { blocked.resume(returning: Policies(offline: Counter())) }
+    pending.cancel()
+    await #expect(throws: CancellationError.self) { try await pending.value }
+    #expect(await cache.policies == nil)
+    let retry = Task { try await cache.use { _ in } }
+    let next = try #require(await requests.next())
+    next.resume(returning: Policies(offline: Counter()))
+    try await retry.value
+    #expect(await cache.policies != nil)
+}
+
+@Test(.timeLimit(.minutes(1)))
+func cachePressureDuringLoad() async throws {
+    let loader = ControlledLoader()
+    var requests = loader.loads.makeAsyncIterator()
+    let cache = EngineCache(initial: nil, idleUnload: nil, load: loader.load)
+    let pending = Task {
+        try await cache.use { _ in
+            #expect(await cache.policies != nil)
+        }
+    }
+    let request = try #require(await requests.next())
+    await cache.memoryPressure()
+    request.resume(returning: Policies(offline: Counter()))
+    try await pending.value
+    #expect(await cache.policies == nil)
 }

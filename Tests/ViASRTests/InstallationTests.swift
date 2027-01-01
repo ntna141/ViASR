@@ -3,7 +3,7 @@ import Testing
 @testable import ViASR
 @testable import ViASR2B
 
-private actor FixtureDownloads {
+actor FixtureDownloads {
     let source: URL
     let temp: URL
     let delay: Duration
@@ -53,7 +53,9 @@ func offlineInstallation() async throws {
     #expect(initialEngine === other)
     let loaded = clock.now
     let paths = await downloads.paths
-    #expect(paths.count == 43)
+    #expect(paths.count == 15)
+    #expect(paths.filter { $0.hasSuffix("weights/weight.bin") }.count == 8)
+    try await store.verify(root)
     #expect(Set(paths).count == paths.count)
     #expect(try await store.prepare() === initialEngine)
     let reopened = ModelStore(directory: root, download: downloads.download)
@@ -62,7 +64,7 @@ func offlineInstallation() async throws {
     print("Download", installed - start, "load", loaded - installed, "cached", clock.now - begin, "delay per model", delay)
     #expect(await downloads.paths == paths)
     for engine in [initialEngine, cached] {
-        let phrases = try await Offline(engine: engine).transcribe(FileAudio().open(audio))
+        let phrases = try await Offline(engine: engine).transcribe(FileAudio.open(audio))
         #expect(phrases.map(\.text) == ["Tomorrow will be sunny in the morning with clouds and light rain arriving in the evening."])
     }
 }
@@ -138,7 +140,7 @@ func installationReusesVerifiedFiles() async throws {
 
 @Test(.enabled(if: ProcessInfo.processInfo.environment["VIASR_STARTUP"] != nil))
 func installedEngineLifetime() async throws {
-    let directory = URL(filePath: try #require(ProcessInfo.processInfo.environment["VIASR_MODEL"]))
+    let directory = try #require(try await ModelStore.shared.installed())
     let store = ModelStore(directory: directory) { _ in
         Issue.record("Installed model requested a download")
         throw URLError(.networkConnectionLost)

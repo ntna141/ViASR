@@ -28,6 +28,18 @@ uv run --python 3.12 --with coremltools==9.0 --with numpy python Tools/Decoder/e
 swift test -c release --filter decoderWidths
 ```
 
+## Verify interim previews
+
+Set `VIASR_MODEL` to the installed model directory and `VIASR_CLIPS` to a directory of mono 16 kHz WAV files. Run the benchmark on the installed eight-position decoder.
+
+```sh
+swift test -c release --no-parallel --filter speculativePreviewBenchmark
+```
+
+The benchmark starts each recording with an empty draft. It uses the first 1.024 seconds, then adds 512 ms per preview up to 6.144 seconds. It encodes each input once and alternates which decoder runs first. Both runs use the same model. The speculative run takes its draft from its own previous prediction.
+
+Compare decoder time, prediction calls and token differences. The stable prefix count measures how many leading draft tokens match the new greedy prediction, summed over all previews. Encoding time includes feature extraction. The benchmark excludes warmup, voice detection and scheduling. The fixed intervals make the decoder comparison repeatable. Live sessions adapt the interval to the time each preview takes.
+
 ## Measure one bundle at a time
 
 Use the release library from the test above. Run each model in a separate process. Compare the transcript lines and the peak memory footprint. The last line gives the verified load time, first transcription time and total time for all files after warmup. Record first loads separately from cached loads.

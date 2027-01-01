@@ -17,13 +17,13 @@ func cachedStartup() async throws {
     let finished = DispatchTime.now().uptimeNanoseconds
     #expect(transcript.text == "Tomorrow will be sunny in the morning with clouds and light rain arriving in the evening.")
     let peakAfterTranscript = try peakBytes()
-    let engine = try #require((transcriber.policies?.offline as? Offline)?.engine)
+    let engine = try #require((await transcriber.cache.policies?.offline as? Offline)?.engine)
     let beforeReuse = DispatchTime.now().uptimeNanoseconds
     let reused = try await Transcriber.load()
     let afterReuse = DispatchTime.now().uptimeNanoseconds
     let installed = try await Transcriber.loadIfInstalled()
-    #expect((reused.policies?.offline as? Offline)?.engine === engine)
-    #expect((installed?.policies?.offline as? Offline)?.engine === engine)
+    #expect((await reused.cache.policies?.offline as? Offline)?.engine === engine)
+    #expect((await installed?.cache.policies?.offline as? Offline)?.engine === engine)
     let report: [String: Any] = [
         "load_ms": Double(ready - start) / 1e6,
         "first_transcript_ms": Double(finished - start) / 1e6,

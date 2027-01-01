@@ -9,7 +9,6 @@ public enum TranscriberError: Error, Equatable {
 public struct Transcriber: Sendable {
     public let model: Model
     public let inference: Inference
-    private let audio: any AudioIO
     let cache: EngineCache
 
     public static let shared = Transcriber()
@@ -24,13 +23,12 @@ public struct Transcriber: Sendable {
     }
 
     init(
-        model: Model, inference: Inference, audio: any AudioIO = FileAudio(),
+        model: Model, inference: Inference,
         initial: Policies? = nil, idleUnload: Duration?,
         load: @escaping @Sendable () async throws -> Policies
     ) {
         self.model = model
         self.inference = inference
-        self.audio = audio
         cache = EngineCache(initial: initial, idleUnload: idleUnload, load: load)
     }
 
@@ -77,16 +75,16 @@ public struct Transcriber: Sendable {
         return transcriber
     }
 
-    var policies: Policies? { cache.policies }
-
-    public var isLoaded: Bool { policies != nil }
+    public var isLoaded: Bool {
+        get async { await cache.policies != nil }
+    }
 
     public func load() async throws {
         try await cache.use { _ in }
     }
 
-    public func unload() {
-        cache.unload()
+    public func unload() async {
+        await cache.unload()
     }
 
     public static func transcribe(_ url: URL) async throws -> Transcript {
@@ -98,7 +96,7 @@ public struct Transcriber: Sendable {
     }
 
     public func transcribe(_ url: URL) async throws -> Transcript {
-        try await transcribe(audio.open(url))
+        try await transcribe(FileAudio.open(url))
     }
 
     public func transcribe(_ samples: [Float], sampleRate: Double) async throws -> Transcript {
@@ -111,20 +109,7 @@ public struct Transcriber: Sendable {
         }
     }
 
-    public func record(onPause: Duration? = nil) async throws -> DictationSession {
-        guard let dictationPolicy = policies?.dictation else { throw AudioError.dictationUnavailable }
-        let decoder = dictationPolicy.start(onPause: onPause)
-        do {
-            let microphone = try await audio.microphone(into: decoder.append)
-            return DictationSession(decoder: decoder, microphone: microphone)
-        } catch {
-            await decoder.cancel()
-            throw error
-        }
-    }
-
-    public func dictation(onPause: Duration? = nil) -> DictationSession {
-        guard let policies else { return DictationSession(decoder: nil, microphone: nil, unloaded: true) }
-        return DictationSession(decoder: policies.dictation?.start(onPause: onPause), microphone: nil)
+    public func dictation(mode: DictationMode = .finalOnly, onPause: Duration? = nil) -> DictationSession {
+        DictationSession(session: Session(cache: cache, mode: mode, onPause: onPause))
     }
 }

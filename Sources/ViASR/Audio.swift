@@ -1,16 +1,4 @@
-import Foundation
 import ViASRInference
-
-protocol AudioIO: Sendable {
-    func open(_ url: URL) async throws -> any AudioReader
-    func microphone(into sink: @escaping @Sendable (PCM) async throws -> Void) async throws -> any Microphone
-}
-
-protocol Microphone: Sendable {
-    var levels: AsyncStream<Float> { get }
-    func stopAndDrain() async throws
-    func cancel() async
-}
 
 actor Samples: AudioReader {
     private let audio: PCM
@@ -32,7 +20,8 @@ public enum AudioError: Error {
     case invalidFormat
     case dictationUnavailable
     case invalidSampleRate
-    case microphoneActive
+    case sessionClosed
+    case concurrentAppend
 }
 
 extension PCM {

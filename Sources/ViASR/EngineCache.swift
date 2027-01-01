@@ -1,117 +1,176 @@
 import Dispatch
-import Synchronization
+import Foundation
 import ViASRInference
 
-final class EngineCache: Sendable {
-    private struct State {
-        var policies: Policies?
-        var loading = SharedWork<Policies>()
-        var active = 0
-        var evictWhenIdle = false
-        var timer: Task<Void, Never>?
+actor EngineCache {
+    private enum State {
+        case unloaded
+        case loading(SharedWork<Policies>)
+        case ready(Policies)
 
-        mutating func clear() {
-            timer?.cancel()
-            timer = nil
-            policies = nil
-            loading = SharedWork()
-            evictWhenIdle = false
+        var policies: Policies? {
+            guard case .ready(let policies) = self else { return nil }
+            return policies
+        }
+
+        func completing(_ work: SharedWork<Policies>, with policies: Policies) -> Self {
+            guard case .loading(let current) = self, current === work else { return self }
+            return .ready(policies)
         }
     }
 
-    private let state: Mutex<State>
+    private typealias Resolve = @Sendable () async throws -> Policies
+
+    private enum Request: Sendable {
+        case session(UUID, AsyncStream<Resolve>.Continuation)
+        case unload(CheckedContinuation<Void, Never>)
+        case pressure
+    }
+
+    struct Reservation: Sendable {
+        private let id = UUID()
+        private let cache: EngineCache
+        private let pending: AsyncStream<Resolve>
+
+        init(_ cache: EngineCache) {
+            self.cache = cache
+            let (stream, reply) = AsyncStream<Resolve>.makeStream()
+            pending = stream
+            cache.requests.yield(.session(id, reply))
+        }
+
+        func resolve() async throws -> Policies {
+            for await load in pending { return try await load() }
+            throw CancellationError()
+        }
+
+        func release() async {
+            await cache.endUse(id)
+        }
+    }
+
+    private nonisolated let requests: AsyncStream<Request>.Continuation
     private let idleUnload: Duration?
     private let load: @Sendable () async throws -> Policies
-    private let pressure = PressureObserver()
+    private var state: State
+    private var active = Set<UUID>()
+    private var evictWhenIdle = false
+    private var timer: Task<Void, Never>?
 
     init(initial: Policies?, idleUnload: Duration?, load: @escaping @Sendable () async throws -> Policies) {
-        state = Mutex(State(policies: initial))
+        let (stream, requests) = AsyncStream<Request>.makeStream()
+        self.requests = requests
+        state = initial.map(State.ready) ?? .unloaded
         self.idleUnload = idleUnload
         self.load = load
-        pressure.start { [weak self] in self?.memoryPressure() }
-        if initial != nil { state.withLock { scheduleTimer(&$0) } }
+        Task { [weak self] in
+            let pressure = DispatchSource.makeMemoryPressureSource(
+                eventMask: [.warning, .critical], queue: .global(qos: .utility)
+            )
+            pressure.setEventHandler { requests.yield(.pressure) }
+            pressure.resume()
+            defer { pressure.cancel() }
+            await self?.scheduleTimer()
+            for await request in stream {
+                switch request {
+                case .session(let id, let reply):
+                    await self?.reserve(id, reply)
+                    reply.finish()
+                case .unload(let reply):
+                    await self?.clear()
+                    reply.resume()
+                case .pressure:
+                    await self?.memoryPressure()
+                }
+            }
+        }
     }
 
     deinit {
-        state.withLock { $0.timer?.cancel() }
+        requests.finish()
+        timer?.cancel()
     }
 
-    var policies: Policies? { state.withLock { $0.policies } }
+    var policies: Policies? { state.policies }
 
-    func unload() {
-        state.withLock { $0.clear() }
+    func unload() async {
+        await withCheckedContinuation { requests.yield(.unload($0)) }
+    }
+
+    private func reserve(_ id: UUID, _ reply: AsyncStream<Resolve>.Continuation) {
+        if case .terminated = reply.yield(beginUse(id)) { endUse(id) }
+    }
+
+    private func clear() {
+        timer?.cancel()
+        timer = nil
+        active.removeAll()
+        state = .unloaded
+        evictWhenIdle = false
     }
 
     func memoryPressure() {
-        state.withLock { state in
-            if state.active == 0 {
-                state.clear()
-            } else {
-                state.evictWhenIdle = true
-            }
+        if active.isEmpty {
+            clear()
+        } else {
+            evictWhenIdle = true
         }
     }
 
     func use<T: Sendable>(_ operation: @Sendable (Policies) async throws -> T) async throws -> T {
         try Task.checkCancellation()
-        let (cached, loading) = state.withLock { state in
-            state.active += 1
-            state.timer?.cancel()
-            state.timer = nil
-            return (state.policies, state.loading)
-        }
-        defer { endUse() }
-        let current: Policies
-        if let cached {
-            current = cached
-        } else {
-            current = try await loading.run { [self] in
-                if let policies { return policies }
-                let loaded = try await load()
-                try Task.checkCancellation()
-                state.withLock { state in
-                    if state.loading === loading { state.policies = loaded }
-                }
-                return loaded
-            }
-        }
+        let id = UUID()
+        let resolve = beginUse(id)
+        defer { endUse(id) }
+        let policies = try await resolve()
         try Task.checkCancellation()
-        return try await operation(current)
+        return try await operation(policies)
     }
 
-    private func endUse() {
-        state.withLock { state in
-            state.active -= 1
-            guard state.active == 0 else { return }
-            if state.evictWhenIdle {
-                state.clear()
-            } else if state.policies != nil {
-                scheduleTimer(&state)
-            }
+    private func beginUse(_ id: UUID) -> Resolve {
+        active.insert(id)
+        timer?.cancel()
+        timer = nil
+        let work: SharedWork<Policies>
+        switch state {
+        case .unloaded:
+            work = SharedWork()
+            state = .loading(work)
+        case .loading(let current):
+            work = current
+        case .ready(let policies):
+            return { policies }
+        }
+        return { try await work.run { try await self.prepare(work, for: id) } }
+    }
+
+    private func prepare(_ work: SharedWork<Policies>, for id: UUID) async throws -> Policies {
+        if active.contains(id), let policies { return policies }
+        let loaded = try await load()
+        try Task.checkCancellation()
+        state = state.completing(work, with: loaded)
+        return loaded
+    }
+
+    private func endUse(_ id: UUID) {
+        guard active.remove(id) != nil, active.isEmpty else { return }
+        if evictWhenIdle || policies == nil {
+            clear()
+        } else {
+            scheduleTimer()
         }
     }
 
-    private func scheduleTimer(_ state: inout State) {
-        guard let idleUnload else { return }
-        state.timer = Task(priority: .utility) { [weak self] in
-            do { try await Task.sleep(for: idleUnload) }
-            catch { return }
-            self?.state.withLock { state in
-                if !Task.isCancelled && state.active == 0 { state.clear() }
-            }
+    private func scheduleTimer() {
+        guard let idleUnload, active.isEmpty, policies != nil, timer == nil else { return }
+        timer = Task(priority: .utility) { [weak self] in
+            try? await Task.sleep(for: idleUnload)
+            await self?.expire()
         }
     }
-}
 
-private final class PressureObserver: @unchecked Sendable {
-    private let source = DispatchSource.makeMemoryPressureSource(
-        eventMask: [.warning, .critical], queue: .global(qos: .utility)
-    )
-
-    func start(_ action: @escaping @Sendable () -> Void) {
-        source.setEventHandler(handler: action)
-        source.resume()
+    private func expire() {
+        guard !Task.isCancelled, active.isEmpty else { return }
+        clear()
     }
-
-    deinit { source.cancel() }
 }

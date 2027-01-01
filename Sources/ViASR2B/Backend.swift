@@ -30,6 +30,6 @@ package enum Backend: ModelProvider {
 
 private extension Policies {
     init(engine: Engine) {
-        self.init(offline: Offline(engine: engine))
+        self.init(offline: Offline(engine: engine), dictation: Dictation(engine: engine))
     }
 }
