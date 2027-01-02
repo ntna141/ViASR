@@ -1,5 +1,7 @@
 # ViASR
 
+[abstractions.sh](https://abstractions.sh) · [Hugging Face](https://huggingface.co/nl1cs/vi-asr-2b)
+
 Transcribe Vietnamese and English on device, even when speakers switch languages. Requires Swift 6.2 and iOS 18+ or macOS 15+.
 
 ViASR currently supports only the [Vi-ASR-2B Core ML bundle](https://huggingface.co/nl1cs/vi-asr-2b/tree/main/ane) for the Apple Neural Engine (ANE). It uses mixed precision, including 4-bit weights.
